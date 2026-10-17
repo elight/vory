@@ -96,7 +96,7 @@ struct VoryTabBar: View {
     private var circleSize: CGFloat { barHeight }
 
     var body: some View {
-        GlassEffectContainer(spacing: circleGap) {
+        VoryGlassEffectContainer(spacing: circleGap) {
             HStack(spacing: circleGap) {
                 capsule
                 if showVoice { voiceCircle }
@@ -132,7 +132,7 @@ struct VoryTabBar: View {
         } label: {
             Image(systemName: "mic.fill").font(.system(size: 22, weight: .medium))
                 .frame(width: circleSize, height: circleSize)
-                .glassEffect(.regular.interactive(), in: .circle)
+                .voryGlassEffect(.regular.interactive(), in: .circle)
         } primaryAction: {
             voice(nil)
         }
@@ -155,7 +155,7 @@ struct VoryTabBar: View {
             Image(systemName: "square.and.pencil").font(.system(size: 23, weight: .medium))
                 .offset(x: 0, y: -2.5)
                 .frame(width: circleSize, height: circleSize)
-                .glassEffect(.regular.interactive(), in: .circle)
+                .voryGlassEffect(.regular.interactive(), in: .circle)
         }
         .buttonStyle(.plain)
         .barShieldCircle("compose")
@@ -194,7 +194,7 @@ struct VoryTabBar: View {
                 GlassEffectContainer {
                     Capsule().fill(.clear)
                         .frame(width: slotWidth, height: slotHeight)
-                        .glassEffect(.clear.interactive(), in: .capsule)
+                        .voryGlassEffect(.clear.interactive(), in: .capsule)
                 }
                 .scaleEffect(dragging ? 1.12 : 1)
                 .offset(x: lensX, y: lensY)
@@ -225,7 +225,7 @@ struct VoryTabBar: View {
             .onChange(of: touching) { _, on in if !on { DispatchQueue.main.async { dragGone() } } }
         }
         .frame(height: barHeight)
-        .glassEffect(.regular, in: .capsule)
+        .voryGlassEffect(.regular, in: .capsule)
         // The system's own feedback, one for the whole drag (#796; a new generator was made at each tab it passed): a
         // light tap as the lens lifts, and a selection tick at each tab it passes, not at the drop.
         .sensoryFeedback(.impact(weight: .light), trigger: dragX != nil) { was, now in !was && now }

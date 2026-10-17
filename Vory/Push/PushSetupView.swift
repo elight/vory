@@ -114,7 +114,7 @@ struct PushSetupView: View {
                 Button { go(to: p) } label: {
                     Image(systemName: "chevron.left").font(.body.weight(.semibold)).foregroundStyle(.primary).frame(width: 40, height: 40)
                 }
-                .buttonStyle(.glass).buttonBorderShape(.circle)
+                .voryGlassButtonStyle().buttonBorderShape(.circle)
                 .disabled(locked)
                 .padding(.leading, 16).padding(.top, 10)
                 .accessibilityLabel("Back")
