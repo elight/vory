@@ -462,7 +462,56 @@ struct MainTabView: View {
             // The selected tab was removed from the layout: fall back to Chats instead of a blank pane.
             if !now.contains(model.selectedTab) { model.selectedTab = .chats }
         }
+        #if os(iOS)
+        // iPad hardware keys (#816): hidden buttons carry the ⌘N and ⌘⇧P shortcuts at the app's
+        // root, where they answer from any page. The Mac's own menu (VoryMacApp) holds its ⌘N;
+        // these are the iPad's. The buttons answer to the keys, never to a touch.
+        .background { hardwareKeys }
+        #endif
     }
+
+    #if os(iOS)
+    /// The hardware-key holders: a keyboardShortcut needs a Button, and a zero-sized clipped one
+    /// keeps it out of the layout, the screen-reader order and the taps.
+    @ViewBuilder private var hardwareKeys: some View {
+        ZStack {
+            Button("") { compose() }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(model.runtime == nil)
+            Button("") { Task { await togglePin() } }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(model.runtime == nil || model.visibleChatID?.isEmpty != false)
+        }
+        .frame(width: 0, height: 0)
+        .clipped()
+        .accessibilityHidden(true)
+    }
+
+    /// ⌘⇧P (#816): pin or unpin the chat on screen. The row is read first — the app holds no pin
+    /// state for the open chat (it lives on the list's row), and guessing would unpin one that is
+    /// already pinned — then the same patch the list's row menu sends; the list reloads by
+    /// notification, all its pages being alive in the tab tree.
+    private func togglePin() async {
+        guard let runtime = model.runtime, let chat = model.visibleChat, !chat.storedID.isEmpty else { return }
+        let profile = chat.profile ?? runtime.selectedProfile
+        let pinned: Bool
+        do {
+            let row: JSONValue = try await runtime.api.get("/api/sessions/\(chat.storedID)", profile: profile)
+            pinned = row["pinned"]?.boolValue ?? ((row["pinned"]?.doubleValue ?? 0) != 0)
+        } catch {
+            chat.banner = "Could not read the chat: \(PinSupport.reason(error))"
+            return
+        }
+        do {
+            try await SessionMutation.patch(runtime.api, id: chat.storedID, profile: profile, fields: ["pinned": .bool(!pinned)])
+            NotificationCenter.default.post(name: .refreshChats, object: nil)
+        } catch {
+            chat.banner = PinSupport.isOldGatewayRefusal(error)
+                ? PinSupport.tooOld
+                : "Could not \(pinned ? "unpin" : "pin") the chat: \(PinSupport.reason(error))"
+        }
+    }
+    #endif
 
     /// The compose circle: a chat with the bot whose page is in front, otherwise a new chat on Chats.
     private func compose() {
