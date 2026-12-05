@@ -59,4 +59,62 @@ import Testing
         guard case .steer(let text, let status)? = c.items.last?.kind else { Issue.record("no steer row"); return }
         #expect(text == "this way" && status == "queued")
     }
+
+    // MARK: #816 — Return on a hardware keyboard sends with steerIfRunning.
+
+    /// Return on a hardware keyboard while a turn runs: the words steer, the queue stays empty.
+    @Test func sendingWithSteerIfRunningSteersInsteadOfQueueing() async throws {
+        let c = try chat()
+        c.isRunning = true
+        var calls: [(String, [String: JSONValue])] = []
+        c.gatewayStandIn = { m, p in
+            calls.append((m, p))
+            return m == "session.steer" ? .object(["status": .string("queued")]) : .object(["status": .string("started")])
+        }
+        let back = await c.send("this way", steerIfRunning: true)
+        await settle()
+        #expect(back == nil)
+        #expect(calls.map(\.0) == ["session.steer"])
+        #expect(c.queue.isEmpty)
+        // A taken steer joins the turn; the Steer-now button never recorded those words in the
+        // composer history either, and neither does this path.
+        #expect(c.composerHistory.isEmpty)
+    }
+
+    /// The same Return whose steer the turn no longer takes: sent once through the normal path,
+    /// and recorded once — `steer`'s fallback comes back through `send`, so `send` must not
+    /// have appended first (#816).
+    @Test func aRefusedHardwareSteerSendsAndRecordsItsWordsOnce() async throws {
+        let c = try chat()
+        c.isRunning = true
+        var calls: [(String, [String: JSONValue])] = []
+        c.gatewayStandIn = { m, p in
+            calls.append((m, p))
+            return m == "session.steer" ? .object(["status": .string("rejected")]) : .object(["status": .string("started")])
+        }
+        let back = await c.send("after all", steerIfRunning: true)
+        await settle()
+        #expect(back == nil)
+        // The turn is still marked running in the test, so the fallback send queues behind it
+        // (with a real ended turn it submits); either way the words are dispatched once, and the
+        // history lists them once — `send` let the fallback do the recording.
+        #expect(calls.map(\.0) == ["session.steer"])
+        #expect(c.queue.map(\.text) == ["after all"])
+        #expect(c.composerHistory == ["after all"])
+    }
+
+    /// Return with no turn running: steerIfRunning changes nothing — straight to the next message.
+    @Test func steerIfRunningWithNoTurnRunningSendsNormally() async throws {
+        let c = try chat()
+        var calls: [(String, [String: JSONValue])] = []
+        c.gatewayStandIn = { m, p in
+            calls.append((m, p))
+            return .object(["status": .string("started")])
+        }
+        let back = await c.send("plain words", steerIfRunning: true)
+        await settle()
+        #expect(back == nil)
+        #expect(calls.map(\.0) == ["prompt.submit"])
+        #expect(c.composerHistory == ["plain words"])
+    }
 }

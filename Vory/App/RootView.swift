@@ -409,6 +409,12 @@ struct MainTabView: View {
             // covered its first tabs; at the foot nothing in the status column reaches it.
             let outer = VoryTabBar.stripCentreFromEdge - VoryTabBar.stripItemWidth / 2
             pages
+                // ⌘N on a hardware keyboard: a new chat with the bot whose page is in front,
+                // the compose circle's own action (#816). The button is a hook for the key
+                // command only; on the Mac the menus carry ⌘N.
+                #if os(iOS)
+                .background(newChatKeyCommand)
+                #endif
                 .safeAreaInset(edge: .bottom, spacing: 0) { if !vertical { bar } }
                 .safeAreaInset(edge: side, spacing: 0) { if vertical && !inStrip { bar } }
                 .overlay(alignment: side == .leading ? .bottomLeading : .bottomTrailing) {
@@ -469,6 +475,19 @@ struct MainTabView: View {
         if model.selectedTab != .bots || model.composeProfile == nil { leaveForChats() }
         model.newChatRequest = UUID()
     }
+
+    #if os(iOS)
+    /// ⌘N on a hardware keyboard (#816): `compose`, as the circle does. The button rides in the
+    /// pages' background for the key command alone — invisible, unreachable by touch, and silent
+    /// to VoiceOver.
+    private var newChatKeyCommand: some View {
+        Button(action: compose) { EmptyView() }
+            .keyboardShortcut("n", modifiers: .command)
+            .opacity(0)
+            .accessibilityHidden(true)
+    }
+    #endif
+
     private func composeFull() {
         leaveForChats()
         model.newChatSheetRequest = UUID()

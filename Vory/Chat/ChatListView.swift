@@ -235,6 +235,11 @@ struct ChatListView: View {
                     ContentUnavailableView("No gateway selected", systemImage: "antenna.radiowaves.left.and.right.slash", description: Text(model.activationError ?? "Choose a gateway in Settings."))
                 }
             }
+            // ⌘⇧P on a hardware keyboard: pin/unpin the chat on screen (#816). A hook for the
+            // key command alone; it acts through `patch`, the row's own Pin item.
+            #if os(iOS)
+            .background(pinKeyCommand)
+            #endif
             .navigationTitle(windowTitle)
             .navigationBarTitleDisplayMode(.inline)
             #if os(iOS)
@@ -1562,6 +1567,31 @@ struct ChatListView: View {
         }
         await load()
     }
+
+    #if os(iOS)
+    /// ⌘⇧P on a hardware keyboard (#816): pin or unpin the chat on screen, the row's Pin item
+    /// from the keyboard. The button rides in the page's background for the key command alone.
+    private var pinKeyCommand: some View {
+        Button(action: toggleVisiblePin) { EmptyView() }
+            .keyboardShortcut("p", modifiers: [.command, .shift])
+            .opacity(0)
+            .accessibilityHidden(true)
+    }
+
+    /// The chat on screen (`visibleChatID`), pinned or unpinned. Nothing happens with no chat
+    /// open, with a Hermes too old to keep pins, and with a row the list has not loaded (a deep
+    /// link straight into a chat that the list never fetched).
+    private func toggleVisiblePin() {
+        guard pinsKept, model.visibleChatID != nil else { return }
+        Task {
+            // The row is read again as the task runs: a second press in the same moment toggles
+            // what the first press just pinned, not the state from before it.
+            guard let id = model.visibleChatID,
+                  let s = sessions.first(where: { $0.id == id }) ?? searchResults.first(where: { $0.id == id }) else { return }
+            await patch(s, ["pinned": .bool(!(s.pinned ?? false))])
+        }
+    }
+    #endif
 
     /// `afterClose`: from a row's swipe action or its menu, which close as the button is tapped.
     /// The gateway is told at once; the row moves (a pin, an unpin) or goes (an archive) once the

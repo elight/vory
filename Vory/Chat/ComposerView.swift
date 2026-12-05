@@ -606,6 +606,8 @@ struct ComposerView: View {
         ComposerTextView(text: $text, placeholder: newMessage?.placeholder ?? "Type / for commands", focused: $focused, maxLines: visibleLines,
                          accessibilityID: newMessage != nil ? "newchat.text" : "composer.text",
                          onSend: { Task { await send() } },
+                         onQueue: { Task { await send(as: .queue) } },
+                         onSteer: { Task { await send(as: .steer) } },
                          onPasteData: { data, name, type in stagePasted(data, name: name, type: type) },
                          onArrow: { moveSelection($0) || recallHistory($0) },
                          onReturn: { takeOnReturn() },
@@ -1290,10 +1292,27 @@ struct ComposerView: View {
         }
     }
 
-    private func send() async {
-        // The New Message sheet starts the chat with the words; the draft holds the rest.
-        if let newMessage { newMessage.send(text); return }
-        if chat.editingID != nil { await resendEdited(); return }
+    private func send() async { await send(as: .plain) }
+
+    /// How the composer's words are being submitted (#816): the Send button (`.plain`),
+    /// Shift-Return on a hardware keyboard (`.queue`), Return (`.steer`). The composition — quote,
+    /// edit, history — is the same for all three; where the words land is the chat's business
+    /// (`ChatSession` queues only while a turn runs, and steers only while one runs, so both
+    /// chords send normally when nothing is running). The two chords keep the cursor in the field
+    /// whatever Close keyboard after sending says: that setting is for the on-screen keyboard,
+    /// and the point of a chord is to keep typing right away.
+    private enum SendChord { case plain, queue, steer }
+
+    private func send(as chord: SendChord) async {
+        // The New Message sheet starts the chat with the words; the draft holds the rest. A draft
+        // or an edit's resend only sends — the queue and steer chords have nowhere particular to
+        // go there — so they add the line Shift-Return added before #816.
+        if newMessage != nil || chat.editingID != nil {
+            if chord != .plain { text += "\n"; return }
+            if let newMessage { newMessage.send(text); return }
+            await resendEdited()
+            return
+        }
         var t = text
         Perf.stamp("slash: send \(t.prefix(30))")
         if !quote.isEmpty {
@@ -1304,12 +1323,23 @@ struct ComposerView: View {
             quote = ""
         }
         text = ""
-        // The app's chats keep the cursor for the next message unless Close keyboard after sending is on (#350); the
-        // tour's and the demo's put the keyboard away either way.
-        focused = ComposerFocusRule.afterSend(placeKeepsFocus: focusesAfterSend, closeAfterSending: closeKeyboardAfterSend)
+        switch chord {
+        case .plain:
+            // The app's chats keep the cursor for the next message unless Close keyboard after sending is on (#350); the
+            // tour's and the demo's put the keyboard away either way.
+            focused = ComposerFocusRule.afterSend(placeKeepsFocus: focusesAfterSend, closeAfterSending: closeKeyboardAfterSend)
+        case .queue, .steer:
+            // The chord exists to keep typing (#816): the cursor stays in the field, in the
+            // tour and the demo too, and even when the chord fell through to a normal send.
+            focused = true
+        }
         historyCursor = nil
         NotificationCenter.default.post(name: .hermesMessageSent, object: chat)
-        if let prefill = await chat.send(t) { text = prefill }
+        // Attachments take the normal path: a steer carries words only. A slash command is
+        // sorted out inside `chat.send`, before its steer-or-queue branch is reached.
+        let steer = chord == .steer && ComposerReturnRule.steerThis(running: chat.isRunning,
+                                                                    hasAttachments: !chat.staged.isEmpty)
+        if let prefill = await chat.send(t, steerIfRunning: steer) { text = prefill }
     }
 
     /// Send while editing (#556): the gateway takes the old message and what followed it back, and these words go in its

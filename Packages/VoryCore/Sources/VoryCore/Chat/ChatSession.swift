@@ -1408,7 +1408,9 @@ public final class ChatSession: @MainActor Identifiable, ChatIdentity {
     @discardableResult
     /// Sends a message (queued behind a running turn). `voice` marks a spoken turn: the gateway
     /// then answers in short plain sentences, with the recent spoken exchange in mind.
-    public func send(_ rawText: String, voice: VoiceTurn? = nil) async -> String? {
+    /// `steerIfRunning` hands the words to the running turn instead of queueing them (#816's
+    /// hardware Return); with no turn running it changes nothing.
+    public func send(_ rawText: String, voice: VoiceTurn? = nil, steerIfRunning: Bool = false) async -> String? {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         // A file still staging is part of this message: waited for before anything is decided, so a message of only
         // that file is not taken for an empty one.
@@ -1416,9 +1418,19 @@ public final class ChatSession: @MainActor Identifiable, ChatIdentity {
         guard !text.isEmpty || !staged.isEmpty else { return nil }
         await awaitResume()
         if let e = resumeError { return "This chat could not be opened on the gateway: \(e)" }
-        if !text.isEmpty { composerHistory.append(text) }
-        if text.hasPrefix("/"), staged.isEmpty { return await dispatchSlash(text) }
+        if text.hasPrefix("/"), staged.isEmpty {
+            if !text.isEmpty { composerHistory.append(text) }
+            return await dispatchSlash(text)
+        }
+        // A steer's words are recorded when the steer sends them (its refusal paths come back
+        // through `send`); recording them here too would list a refused steer twice (#816), and
+        // a taken one joins a turn, which the Steer-now button never recorded either.
+        if !text.isEmpty, !steerIfRunning { composerHistory.append(text) }
         if isRunning {
+            // Return on a hardware keyboard (#816): the running turn takes the words now. A turn
+            // that ended while the steer was out sends them as the next message, which is what
+            // `steer` does on its own when the gateway refuses or the generation goes stale.
+            if steerIfRunning { return await steer(text) }
             queue.append(QueuedMessage(text: text, voice: voice))
             return nil
         }
