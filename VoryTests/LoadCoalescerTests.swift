@@ -58,10 +58,30 @@ import Testing
             }
             try? await Task.sleep(for: .milliseconds(10))
         }
-        if c.tick > answered { answerView(c, generation: c.tick) }
+        if c.tick > answered {
+            answered = c.tick
+            answerView(c, generation: answered)
+        }
         let loads = c.tick - first
         // 1 s at a 0.25 s floor: about four loads, never one per request, never a runaway.
         #expect(loads >= 2 && loads <= 7, "got \(loads) loads in one second")
+        // Drain the window before checking it is quiet. The loop asks again every 10 ms, so its
+        // last request lands during a running load more often than not, and the no-lost-request
+        // contract owes that request a trailing load. It fires up to a floor after the load it
+        // follows — inside a 400 ms quiet window — so snapshotting right away races the
+        // contract, not the coalescer. Play the view until no new tick appears for 400 ms: with
+        // nothing new asked, each answer ends its trailing chain, so the drain settles. Bounded
+        // so a window that never settles fails the assert below instead of hanging here.
+        let drainDeadline = Date().addingTimeInterval(2)
+        var quietSince = Date()
+        while Date().timeIntervalSince(quietSince) < 0.4, Date() < drainDeadline {
+            if c.tick > answered {
+                answered = c.tick
+                answerView(c, generation: answered, ms: 20)
+                quietSince = Date()
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         let after = c.tick
         try? await Task.sleep(for: .milliseconds(400))
         #expect(c.tick == after)  // quiet means no loads
