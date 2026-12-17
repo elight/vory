@@ -75,10 +75,6 @@ struct ChatListView: View {
     @State private var sessions: [StoredSession] = []
     /// Bumped by a tap on the selected Chats tab: the list scrolls to its first row.
     @State private var scrollToTop = 0
-    /// Rows waiting for their swipe action or menu to close before they move (#372): their pin
-    /// and archive as they were, kept by a reload that lands in the wait, so the change cannot
-    /// arrive unanimated ahead of its own move.
-    @State private var heldRows: [String: (pinned: Bool?, archived: Bool?)] = [:]
     /// Until when a row's move is playing: a reload placed in the middle of it left a blank row
     /// where the moving one was going, so it waits.
     @State private var movingUntil = Date.distantPast
@@ -91,8 +87,6 @@ struct ChatListView: View {
     static let closeBeforeMove: Duration = .milliseconds(250)
     /// The move itself (a snappy spring), for `movingUntil`.
     static let moveLength: TimeInterval = 0.4
-    /// Chats the user deleted here, so a pinned row is not kept alive from memory afterwards.
-    @State private var droppedIDs: Set<String> = []
     @State private var searchText = ""
     @State private var searchPresented = false
     #if os(macOS)
@@ -1148,6 +1142,8 @@ struct ChatListView: View {
         withAnimation(.snappy) {
             for i in sessions.indices where done.contains(sessions[i].id) { sessions[i].archived = true; sessions[i].pinned = false }
         }
+        // Fenced as one batch: an answer taken before these went must not flip them back (#963).
+        for id in done { runtime.pendingMutations.commit(id, pinned: false, archived: true) }
         await loadNow()
     }
 
@@ -1155,19 +1151,22 @@ struct ChatListView: View {
         guard let runtime else { return }
         var failed: [(StoredSession, Error)] = []
         for s in list {
-            droppedIDs.insert(s.id)
+            runtime.pendingMutations.fenceDeletion(s.id)
             if let chat = runtime.chatForStored(s.id) { runtime.closeChat(chat) }
             // A refusal is said, and the chat stays: swallowed, it came back with the next list as if deleted and
             // undeleted by itself (#467, a newer Hermes refusing every delete without its revision).
             do { try await SessionMutation.delete(runtime.api, id: s.id, profile: s.profile ?? runtime.selectedProfile) }
-            catch { failed.append((s, error)); droppedIDs.remove(s.id) }
+            catch { failed.append((s, error)); runtime.pendingMutations.undo(s.id) }
         }
         sessions.removeAll { s in list.contains { l in l.id == s.id } && !failed.contains { $0.0.id == s.id } }
         if let (first, error) = failed.first {
             actionFailure = ActionFailure(title: failed.count == 1 ? "Could not delete \u{201C}\(first.displayTitle)\u{201D}" : "Could not delete \(failed.count) chats",
                                           message: PinSupport.reason(error))
+            // Read again only after a failure, to bring the refused rows back. After a success the
+            // rows are gone and the fence keeps them gone: that read was a ghost's delivery
+            // vehicle, an answer taken before the delete committed re-baking the row (#963).
+            await loadNow()
         }
-        await loadNow()
     }
 
     /// A pull, or Refresh on the Mac. When the gateway has not answered for its bots yet (the
@@ -1286,6 +1285,9 @@ struct ChatListView: View {
                 all = rows.map { var s = $0; if s.profile == nil || s.profile!.isEmpty { s.profile = listed }; return s }
             }
             pinsKept = PinSupport.kept(rows: all, connection: runtime.connection.id)
+            // The gateway's answer before anything is added to it: the fence's proof is compared
+            // against this, so a row kept open locally can never "confirm" an edit of its own (#963).
+            let served = all
             // Chats open in the app that the gateway does not list yet: a new chat gets its
             // stored row on the first prompt and the row fills in as the turn flushes, so a chat
             // started moments ago (or one still running) could vanish from the list on the way
@@ -1324,12 +1326,13 @@ struct ChatListView: View {
             // close keeps its pin and archive as they were until it moves (#372).
             let moving = movingUntil.timeIntervalSinceNow
             if moving > 0 { try? await Task.sleep(for: .seconds(moving)) }
-            let held = heldRows
-            if !held.isEmpty {
-                all = all.map { s in
-                    guard let h = held[s.id] else { return s }
-                    var t = s; t.pinned = h.pinned; t.archived = h.archived; return t
-                }
+            // Paint from the fence: a chat deleted here cannot be re-baked by an answer taken
+            // before the delete (the ghost, #963), and an edit made here shows until the gateway
+            // has been heard agreeing to it. What the answer proves clears the fence.
+            let fence = runtime.pendingMutations.edits
+            if !fence.isEmpty {
+                all = PendingMutations.overlay(fence, on: all)
+                runtime.pendingMutations.listProved(by: served)
             }
             // Placed without animation: rows whose words changed cross-faded over themselves.
             var tx = Transaction(); tx.disablesAnimations = true
@@ -1641,18 +1644,21 @@ struct ChatListView: View {
     }
 
     private func delete(_ s: StoredSession) async {
-        droppedIDs.insert(s.id)
         guard let runtime else { return }
+        runtime.pendingMutations.fenceDeletion(s.id)
         if let chat = runtime.chatForStored(s.id) { runtime.closeChat(chat) }
         sessions.removeAll { $0.id == s.id }
         // The chat's own bot, not the selected one: with All bots on, rows come from every profile. A refusal is said
         // and the chat comes back at once, not silently with the next list (#467).
         do { try await SessionMutation.delete(runtime.api, id: s.id, profile: s.profile ?? runtime.selectedProfile) }
         catch {
-            droppedIDs.remove(s.id)
+            runtime.pendingMutations.undo(s.id)
             actionFailure = ActionFailure(title: "Could not delete \u{201C}\(s.displayTitle)\u{201D}", message: PinSupport.reason(error))
+            // Read again only after a failure, to bring the refused row back. After a success the row is
+            // gone and the fence keeps it gone: the read after success was the ghost's delivery
+            // vehicle, an answer taken before the delete committed re-baking the row (#963).
+            await loadNow()
         }
-        await loadNow()
     }
 
     /// `afterClose`: from a row's swipe action or its menu, which close as the button is tapped.
@@ -1668,15 +1674,20 @@ struct ChatListView: View {
         var pinned: Bool?, archived: Bool?
         if case .bool(let v)? = body["pinned"] { pinned = v }
         if case .bool(let v)? = body["archived"] { archived = v }
-        if afterClose { heldRows[s.id] = was }
+        // Fenced from the first: while the swipe or menu closes the row shows the chat as it was
+        // (#372), from the moment the edit is applied it shows the edit, and an answer taken
+        // before the gateway wrote cannot flip it back (#963). Every path arms this, menu as well
+        // as swipe: the old fence armed only the swipe and cleared before the answer landed.
+        let fence = runtime.pendingMutations
+        if afterClose { fence.beginClose(s.id, pinned: was.pinned, archived: was.archived) }
         // Fenced on a newer Hermes (#467): the chat's revision with the edit.
         let targetProfile = s.profile ?? runtime.selectedProfile
         let api = runtime.api
         async let sent: Void = SessionMutation.patch(api, id: s.id, profile: targetProfile, fields: body)
         if afterClose { try? await Task.sleep(for: Self.closeBeforeMove) }
         // Shown now, by the row's id (a reload in the wait may have reordered the list); the
-        // gateway's answer decides whether it stays that way.
-        heldRows[s.id] = nil
+        // gateway's answer decides whether it stays that way, and the fence holds it until one does.
+        fence.commit(s.id, pinned: pinned, archived: archived)
         movingUntil = Date().addingTimeInterval(Self.moveLength)
         withAnimation(.snappy) {
             if let i = sessions.firstIndex(where: { $0.id == s.id }) {
@@ -1693,10 +1704,11 @@ struct ChatListView: View {
             _ = try await sent
         } catch HermesAPIError.http(let status, _) where status == 404 {
             // The gateway no longer has this id (compressed onto a new one, deleted elsewhere):
-            // the row was stale, and the gateway's list is the truth.
+            // the row was stale, the gateway's list is the truth, and the fence keeps it out (#963).
             withAnimation(.snappy) { sessions.removeAll { $0.id == s.id } }
-            droppedIDs.insert(s.id)
+            fence.fenceLoss(s.id)
         } catch {
+            fence.undo(s.id)
             withAnimation(.snappy) {
                 if let i = sessions.firstIndex(where: { $0.id == s.id }) { sessions[i].pinned = was.pinned; sessions[i].archived = was.archived }
             }

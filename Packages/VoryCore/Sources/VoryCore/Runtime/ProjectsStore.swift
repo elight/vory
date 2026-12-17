@@ -106,22 +106,38 @@ public final class ProjectsStore {
     /// Which chats are in which project. Cheap; called again when the session list changes.
     /// Single-flight with one trailing read, for the same reason as `refresh()` — the gateway's
     /// handler used to call this and `refresh()` for the same event, which doubled the traffic.
-    public func refreshTree() async {
-        guard runtime != nil, available == true else { return }
-        if treeRefreshing { treeQueued = true; return }
+    /// Returns the gateway's answer raw, before this device's pending moves are painted over it
+    /// (#963), so a caller can tell what the gateway actually said from what the app shows; nil
+    /// when a read was already running and this call only queued the trailing one, or the read
+    /// failed.
+    @discardableResult
+    public func refreshTree() async -> [String: String]? {
+        guard runtime != nil, available == true else { return nil }
+        if treeRefreshing { treeQueued = true; return nil }
         treeRefreshing = true
-        await refreshTreeOnce()
+        var served = await refreshTreeOnce()
         while treeQueued {
             treeQueued = false
-            await refreshTreeOnce()
+            served = await refreshTreeOnce() ?? served
         }
         treeRefreshing = false
+        return served
     }
 
-    private func refreshTreeOnce() async {
-        guard let runtime else { return }
-        guard let r: ProjectsTreeResponse = try? await runtime.rpc("projects.tree", ["preview_limit": .number(0), "session_limit": .number(Double(Self.treeSessionLimit))]).decode() else { return }
-        membership = Self.membership(from: r)
+    private func refreshTreeOnce() async -> [String: String]? {
+        guard let runtime else { return nil }
+        guard let r: ProjectsTreeResponse = try? await runtime.rpc("projects.tree", ["preview_limit": .number(0), "session_limit": .number(Double(Self.treeSessionLimit))]).decode() else { return nil }
+        let served = Self.membership(from: r)
+        let fence = runtime.pendingMutations.edits
+        if fence.isEmpty { membership = served }
+        else {
+            // A move made here shows until a tree read agrees to it: an answer taken before the
+            // move (projects.db and the session list are separate stores) cannot flicker the
+            // chat's folder chip back (#963).
+            membership = PendingMutations.overlay(fence, on: served)
+            runtime.pendingMutations.treeProved(by: served)
+        }
+        return served
     }
 
     private static func membership(from r: ProjectsTreeResponse) -> [String: String] {
@@ -143,10 +159,14 @@ public final class ProjectsStore {
     /// coming — per-bot reads on every reload would be hundreds of calls a minute for grouping
     /// that almost never changes. The selected bot's own projects have no window: they answer
     /// the pull.
-    public func refreshOthers(_ profiles: [String]) async {
-        guard available != nil else { return }
+    ///
+    /// Returns each bot's raw answer before the fence (#963), like `refreshTree`; empty when the
+    /// fan-out was inside its window or already running and this call only queued a trailing one.
+    @discardableResult
+    public func refreshOthers(_ profiles: [String]) async -> [String: [String: String]] {
+        guard available != nil else { return [:] }
         pendingOthers = profiles
-        guard available == true else { others = [:]; return }
+        guard available == true else { others = [:]; return [:] }
         let wait = Self.othersDelay(now: .now, lastFire: othersLastFire,
                                     gap: Self.othersMinimumGap, haveRows: !others.isEmpty)
         if let wait {
@@ -160,19 +180,20 @@ public final class ProjectsStore {
                     await self.refreshOthers(self.pendingOthers)  // the window has passed by now
                 }
             }
-            return
+            return [:]
         }
         othersTrailing?.cancel()
         othersTrailing = nil
         othersLastFire = .now
-        if othersRefreshing { othersQueued = true; return }
+        if othersRefreshing { othersQueued = true; return [:] }
         othersRefreshing = true
-        await refreshOthersOnce()
+        var served = await refreshOthersOnce()
         while othersQueued {
             othersQueued = false
-            await refreshOthersOnce()
+            served = await refreshOthersOnce()
         }
         othersRefreshing = false
+        return served
     }
 
     /// When a per-bot fan-out asked for now may run: nil runs it; a number is the seconds to wait
@@ -189,22 +210,28 @@ public final class ProjectsStore {
     /// that started the first read — the list view's bot set is the live one.
     private var pendingOthers: [String] = []
 
-    private func refreshOthersOnce() async {
+    private func refreshOthersOnce() async -> [String: [String: String]] {
         guard let runtime, available == true else {
             if available == false { others = [:] }
-            return
+            return [:]
         }
         let wanted = pendingOthers.filter { $0 != runtime.selectedProfile }
         var out: [String: Scope] = [:]
+        var served: [String: [String: String]] = [:]
+        let fence = runtime.pendingMutations.edits
         for p in wanted {
             guard let list: ProjectsListResponse = try? await runtime.rpc("projects.list", profile: p).decode() else { continue }
             var scope = Scope(projects: list.projects)
             if let tree: ProjectsTreeResponse = try? await runtime.rpc("projects.tree", ["preview_limit": .number(0), "session_limit": .number(Double(Self.treeSessionLimit))], profile: p).decode() {
-                scope.membership = Self.membership(from: tree)
+                let raw = Self.membership(from: tree)
+                served[p] = raw
+                scope.membership = fence.isEmpty ? raw : PendingMutations.overlay(fence, on: raw)
             }
             out[p] = scope
         }
         others = out
+        if !fence.isEmpty { runtime.pendingMutations.treeProved(by: served.values.reduce(into: [:]) { $0.merge($1) { _, n in n } }) }
+        return served
     }
 
     public enum MoveError: LocalizedError {
@@ -263,18 +290,29 @@ public final class ProjectsStore {
                 throw error
             }
             moved += 1
-            // Shown at once; the tree read below is the truth.
+            // Shown at once, and fenced: a tree read taken before the move landed must not put
+            // the chat's old folder back on its chip (#963).
             if own { membership[id] = project?.id } else if let profile { others[profile, default: Scope()].membership[id] = project?.id }
+            runtime.pendingMutations.fenceProject(id, to: project?.id)
         }
-        await refreshAfterMove(profile: profile)
-        if project == nil, let id = sessionIDs.first, let still = self.project(forSession: id) { throw MoveError.stillInProject(folder, still.name) }
+        let served = await refreshAfterMove(profile: profile)
+        // The gateway's raw answer decides, not the fenced view: a move out that the gateway
+        // undid must still say so, and this device's fence for it is void (#963).
+        if project == nil, let id = sessionIDs.first, let pid = served?[id] {
+            let still = project(id: pid) ?? others.values.compactMap { s in s.projects.first { $0.id == pid } }.first
+            if let still {
+                runtime.pendingMutations.undoProject(id)
+                throw MoveError.stillInProject(folder, still.name)
+            }
+        }
         return moved
     }
 
-    private func refreshAfterMove(profile: String?) async {
-        guard let runtime else { return }
-        if profile == nil || profile == runtime.selectedProfile { await refreshTree() }
-        else { await refreshOthers(Array(others.keys)) }
+    @discardableResult
+    private func refreshAfterMove(profile: String?) async -> [String: String]? {
+        guard let runtime else { return nil }
+        if profile == nil || profile == runtime.selectedProfile { return await refreshTree() }
+        return await refreshOthers(Array(others.keys))[profile ?? ""]
     }
 
     private func rt() throws -> GatewayRuntime {
