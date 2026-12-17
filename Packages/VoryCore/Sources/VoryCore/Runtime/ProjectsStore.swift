@@ -299,7 +299,7 @@ public final class ProjectsStore {
         // The gateway's raw answer decides, not the fenced view: a move out that the gateway
         // undid must still say so, and this device's fence for it is void (#963).
         if project == nil, let id = sessionIDs.first, let pid = served?[id] {
-            let still = project(id: pid) ?? others.values.compactMap { s in s.projects.first { $0.id == pid } }.first
+            let still = self.project(id: pid) ?? others.values.compactMap { s in s.projects.first { $0.id == pid } }.first
             if let still {
                 runtime.pendingMutations.undoProject(id)
                 throw MoveError.stillInProject(folder, still.name)
