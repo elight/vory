@@ -2,7 +2,7 @@ import Testing
 @testable import VoryCore
 
 private func row(_ id: String, pinned: Bool? = false, archived: Bool? = false) -> StoredSession {
-    StoredSession(id: id, title: id, pinned: pinned, archived: archived)
+    StoredSession(id: id, title: id, archived: archived, pinned: pinned)
 }
 
 /// The fence (#963): edits made on this device the gateway has not been heard agreeing to.
