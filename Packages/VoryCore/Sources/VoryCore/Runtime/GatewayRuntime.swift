@@ -792,11 +792,10 @@ public final class GatewayRuntime {
     /// alive so a retry re-sends the SAME create. Anything the gateway ANSWERED (a refusal)
     /// created nothing, so a fresh tap starts a fresh create.
     nonisolated static func unknownCreateFailure(_ error: Error) -> Bool {
-        switch error {
-        case is SocketError.timeout, is SocketError.notConnected, is SocketError.closed, is SocketError.cancelled:
-            return true
-        default:
-            return false
+        guard let s = error as? SocketError else { return false }
+        switch s {
+        case .timeout, .notConnected, .closed, .cancelled: return true
+        case .refused: return false
         }
     }
 
