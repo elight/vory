@@ -9,16 +9,20 @@ import UniformTypeIdentifiers
 
 /// What a Return in the composer does on the phone and the iPad, one rule for the on-screen
 /// keyboard and a hardware one. Hardware keys, as the issue asks (#816): a bare Return sends,
-/// or — while the agent is working — steers into the running turn; Shift-Return queues the
-/// message behind the turn; Option-Return adds the line (the Mac field's meaning of old);
+/// or — while the agent is working — steers into the running turn; Option-Return queues the
+/// message behind the turn, or sends it when no turn is running; Shift-Return adds the line;
 /// ⌘-Return sends. The on-screen keyboard keeps its rules untouched: Return adds a line or
 /// sends by the Setting, Shift-Return adds a line. A bare Return takes the open picker's
-/// item before any of it (a typed command is run, not sent).
+/// item before any of it (a typed command is run, not sent); the modifiers mean the typed
+/// words, so ⌥-Return skips the picker. Waiting behind the turn is `/queue <prompt>` too, for
+/// anyone who would rather type it (the gateway's own queue, which the app already forwards).
 enum ComposerReturnRule {
     enum Action: Equatable { case send, steer, queue, newline, pick }
     static func action(hardware: Bool, shift: Bool, option: Bool, command: Bool, pickerOpen: Bool, running: Bool, returnSends: Bool) -> Action {
-        if option { return .newline }
-        if shift { return hardware ? .queue : .newline }
+        // Option is the deliberate key, so it outranks the others. Its words wait behind a
+        // running turn; with none running there is nothing to wait behind, so they send.
+        if option { return hardware ? (running ? .queue : .send) : .newline }
+        if shift { return .newline }
         if command { return .send }
         if pickerOpen { return .pick }
         if hardware { return running ? .steer : .send }
@@ -117,7 +121,9 @@ extension UIResponder {
 
 #if os(macOS)
 /// The Mac composer: SwiftUI's own field, growing to `maxLines`. Return sends, Option-Return
-/// adds a line; Up and Down go to `onArrow` first (history recall, or the chooser's mark); an
+/// adds a line (the iPad's hardware keys are not the same: there ⌥-Return queues the message
+/// and Shift-Return adds the line, #816); Up and Down go to `onArrow` first (history recall,
+/// or the chooser's mark); an
 /// image, movie or document pasted with ⌘V goes out through `onPasteData` to become a staged
 /// attachment.
 struct ComposerTextView: View {
@@ -338,8 +344,8 @@ final class ComposedKeys {
     }
 
     /// A Shift-Return's line break where the cursor is, put in through the window's field
-    /// editor (the composer's, while its keys come in) as Option-Return puts one. False when no
-    /// field is typed in.
+    /// editor (the composer's, while its keys come in) — Shift-Return's own meaning on iOS
+    /// hardware keys too. False when no field is typed in.
     func insertLineBreak() -> Bool {
         guard let e = editor else { return false }
         e.insertNewlineIgnoringFieldEditor(nil)
@@ -347,7 +353,7 @@ final class ComposedKeys {
     }
 
     /// A Shift-Return's line break, where the Return was pressed, put in through the field's
-    /// editor as Option-Return puts one. False when the field is not being typed in.
+    /// editor. False when the field is not being typed in.
     func insertLineBreak(_ key: Return) -> Bool {
         guard let e = fieldEditor else { return false }
         place(key.tail)
@@ -680,9 +686,10 @@ struct ComposerTextView: UIViewRepresentable {
             // A hardware Return the input method took while composing, handed on as a line break
             // once its text is in (Korean does): the hardware rule, as through the key commands.
             if let key = (v as? PasteTextView)?.takeComposedReturn() {
-                // Option-Return's meaning is the line break the field is already inserting.
-                if key.option { return true }
-                hardwareReturn(v, shift: key.shift, option: false, command: key.command)
+                // Shift-Return's meaning is the line break the field is already inserting.
+                // ⌥-Return's is not, so it goes on to the rule even with Shift held with it.
+                if key.shift && !key.option { return true }
+                hardwareReturn(v, shift: key.shift, option: key.option, command: key.command)
                 return false
             }
             switch ComposerReturnRule.action(hardware: false, shift: false, option: false, command: false, pickerOpen: false, running: false, returnSends: parent.returnSends) {
@@ -698,7 +705,7 @@ struct ComposerTextView: UIViewRepresentable {
             }
         }
 
-        /// A hardware Return (#816): steer into a running turn, queue, or send; Option-Return adds
+        /// A hardware Return (#816): steer into a running turn, queue, or send; Shift-Return adds
         /// the line, and a bare Return takes the open chooser's item first.
         func hardwareReturn(_ v: UITextView, shift: Bool, option: Bool, command: Bool) {
             switch ComposerReturnRule.action(hardware: true, shift: shift, option: option, command: command, pickerOpen: false, running: parent.canSteer(), returnSends: parent.returnSends) {
@@ -707,11 +714,12 @@ struct ComposerTextView: UIViewRepresentable {
                 if parent.onReturn() { return }
                 if !v.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parent.onSteer() }
             case .queue:
-                // Queue means these words, behind the turn — not the item the chooser marks.
-                // A modifier skips the chooser, so ⇧-Return never spends it (#816).
+                // ⌥-Return means these words, behind the turn — not the item the chooser marks.
                 if !v.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parent.onSend() }
             case .pick, .send:
-                if parent.onReturn() { return }
+                // ⌥-Return with no turn running sends those same words and skips the chooser for
+                // the same reason; ⌘-Return keeps its older habit of asking it first (#816).
+                if !option, parent.onReturn() { return }
                 if !v.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parent.onSend() }
             }
         }
@@ -860,12 +868,11 @@ final class PasteTextView: UITextView {
         if isComposing { return [] }
         let up = UIKeyCommand(input: UIKeyCommand.inputUpArrow, modifierFlags: [], action: #selector(arrowUp))
         let down = UIKeyCommand(input: UIKeyCommand.inputDownArrow, modifierFlags: [], action: #selector(arrowDown))
-        // A hardware keyboard (#816): Return sends — or steers the running turn — Shift-Return
-        // queues behind it, Option-Return adds the line (what the Mac field's Return does),
-        // ⌘-Return sends too.
+        // A hardware keyboard (#816): Return sends — or steers the running turn — Option-Return
+        // queues behind it, Shift-Return adds the line, ⌘-Return sends too.
         let send = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(returnPressed))
-        let queue = UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(shiftReturnPressed))
-        let newline = UIKeyCommand(input: "\r", modifierFlags: .alternate, action: #selector(optionReturnPressed))
+        let queue = UIKeyCommand(input: "\r", modifierFlags: .alternate, action: #selector(optionReturnPressed))
+        let newline = UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(shiftReturnPressed))
         let commandSend = UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(commandReturnPressed))
         var commands = [up, down, send, queue, newline, commandSend]
         // With the chooser open and a hardware keyboard (an iPad's, say): Tab completes the marked

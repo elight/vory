@@ -5,8 +5,8 @@ import Testing
 /// What Return does in the composer (#816). The on-screen keyboard keeps its old rules — a line,
 /// or a send when the Return key setting says so, and the chooser's item before both. The hardware
 /// keyboard has its own, whichever the setting is: Return sends, or steers the turn in progress;
-/// Shift-Return queues behind it; Option-Return adds the line; ⌘-Return sends. A bare hardware
-/// Return with the chooser open takes the item before any of that.
+/// Option-Return queues behind it — or sends, with no turn to wait behind; Shift-Return adds the
+/// line; ⌘-Return sends. A bare hardware Return with the chooser open takes the item first.
 @Suite struct ComposerReturnTests {
     typealias R = ComposerReturnRule
 
@@ -23,33 +23,36 @@ import Testing
         }
     }
 
-    /// The hardware keyboard, whichever the setting and whichever the turn's state: Shift queues,
-    /// Option is the line, ⌘ sends; a bare Return sends while idle and steers while a turn runs.
+    /// The hardware keyboard, whichever the setting and whichever the turn's state: Option queues,
+    /// Shift is the line, ⌘ sends; a bare Return sends while idle and steers while a turn runs.
     @Test func theHardwareKeysOf816() {
         for returnSends in [false, true] {
-            // Idle: Return sends; Shift queues (waiting behind a turn that is not there yet is
-            // today's send path either way); Option adds the line; ⌘ sends.
+            // Idle: Return sends; Option has no turn to wait behind, so its words send too;
+            // Shift adds the line; ⌘ sends.
             #expect(R.action(hardware: true, shift: false, option: false, command: false, pickerOpen: false, running: false, returnSends: returnSends) == .send)
-            #expect(R.action(hardware: true, shift: true, option: false, command: false, pickerOpen: false, running: false, returnSends: returnSends) == .queue)
-            #expect(R.action(hardware: true, shift: false, option: true, command: false, pickerOpen: false, running: false, returnSends: returnSends) == .newline)
+            #expect(R.action(hardware: true, shift: true, option: false, command: false, pickerOpen: false, running: false, returnSends: returnSends) == .newline)
+            #expect(R.action(hardware: true, shift: false, option: true, command: false, pickerOpen: false, running: false, returnSends: returnSends) == .send)
             #expect(R.action(hardware: true, shift: false, option: false, command: true, pickerOpen: false, running: false, returnSends: returnSends) == .send)
-            // A turn running: Return steers into it, Shift still queues behind it, ⌘ sends anyway.
+            // A turn running: Return steers into it, Option waits behind it, Shift still breaks
+            // the line, ⌘ sends anyway.
             #expect(R.action(hardware: true, shift: false, option: false, command: false, pickerOpen: false, running: true, returnSends: returnSends) == .steer)
-            #expect(R.action(hardware: true, shift: true, option: false, command: false, pickerOpen: false, running: true, returnSends: returnSends) == .queue)
+            #expect(R.action(hardware: true, shift: true, option: false, command: false, pickerOpen: false, running: true, returnSends: returnSends) == .newline)
+            #expect(R.action(hardware: true, shift: false, option: true, command: false, pickerOpen: false, running: true, returnSends: returnSends) == .queue)
             #expect(R.action(hardware: true, shift: false, option: false, command: true, pickerOpen: false, running: true, returnSends: returnSends) == .send)
-            // Option's line outlasts every other modifier.
+            // Option's queue outlasts every other modifier.
             for (shift, command) in [(true, false), (false, true), (true, true)] {
-                #expect(R.action(hardware: true, shift: shift, option: true, command: command, pickerOpen: true, running: true, returnSends: returnSends) == .newline)
+                #expect(R.action(hardware: true, shift: shift, option: true, command: command, pickerOpen: true, running: true, returnSends: returnSends) == .queue)
             }
         }
     }
 
-    /// A bare Return takes the chooser's item first; every modifier skips the chooser, as before —
-    /// on either keyboard.
+    /// A bare Return takes the chooser's item first; the modifiers are the typed words and skip
+    /// it — on either keyboard.
     @Test func theOpenChooserIsTakenByABareReturnOnly() {
         for running in [false, true] {
             #expect(R.action(hardware: true, shift: false, option: false, command: false, pickerOpen: true, running: running, returnSends: false) == .pick)
-            #expect(R.action(hardware: true, shift: true, option: false, command: false, pickerOpen: true, running: running, returnSends: false) == .queue)
+            #expect(R.action(hardware: true, shift: true, option: false, command: false, pickerOpen: true, running: running, returnSends: false) == .newline)
+            #expect(R.action(hardware: true, shift: false, option: true, command: false, pickerOpen: true, running: running, returnSends: false) == (running ? .queue : .send))
             #expect(R.action(hardware: true, shift: false, option: false, command: true, pickerOpen: true, running: running, returnSends: false) == .send)
             for returnSends in [false, true] {
                 #expect(R.action(hardware: false, shift: false, option: false, command: false, pickerOpen: true, running: running, returnSends: returnSends) == .pick)
