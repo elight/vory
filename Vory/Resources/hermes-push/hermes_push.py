@@ -38,11 +38,13 @@ import io
 import json
 import logging
 import os
+import socket
 import ssl
 import subprocess
 import sys
 import time
 import re
+import urllib.error
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -56,7 +58,7 @@ except ImportError as exc:  # pragma: no cover
 log = logging.getLogger("hermes-push")
 
 # Keep in step with plugin/vory-push/plugin.yaml; the app compares the two.
-VERSION = "1.0.42"
+VERSION = "1.0.43"
 USER_AGENT = f"Vory-Push/{VERSION} (Hermes companion)"
 try:
     # Fingerprint of the code actually running: the app compares it with the copy it ships, so a
@@ -65,10 +67,11 @@ try:
 except Exception:  # noqa: BLE001
     SCRIPT_SHA256 = ""
 
-# Seconds a probe that found nothing shields an id. A kanban worker's own session and a `local-`
-# run live in no profile's store, and a probe sweep asked every profile for them on every single
-# discovery — sixteen requests per id per pass, forever.
-PROBE_MISS_SECONDS = 600.0
+# How many refused ids are remembered. A sweep every store answered 404 to is a permanent refusal
+# (no store creates a row for a run after the fact), so the id is never asked about again; this is
+# only the ceiling on that memory, oldest shield first out. Runs that no store ever keeps
+# (`local-` runs, kanban workers — see _never_kept) are skipped outright and never need a shield.
+PROBE_MISS_LIMIT = 4096
 
 
 _CONF_PATH: Path | None = None
@@ -306,6 +309,61 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 #: What the app shows when the configured session token was refused and this machine's Webapp token can't stand in.
 #: ("rejected", not "refused": describe_error reads "refused" as nothing listening.)
 REFUSED_SESSION_TOKEN = "the gateway rejected the companion's session token: set the companion up again from the app's Companion screen"
+
+
+def _local_dial_url(url: str, _addrs=None, _resolve=None) -> str:
+    """The URL to dial for `url`: loopback when the address it names belongs to this machine.
+
+    A companion configured with the machine's own tailnet or LAN address would otherwise make the
+    box dial itself through Tailscale's encryption — every request a socket whose two ends sit in
+    one process. Only a plain http URL is rewritten: an https one may terminate at a proxy or
+    tunnel that only the real name reaches, and an unresolvable or foreign host is dialed exactly
+    as configured. The app-facing URL (public_url, pushes, status) stays the configured one."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        return url
+    if not host or host in _LOOPBACK_HOSTS or (parts.scheme or "http") != "http":
+        return url
+    if _addrs is None:
+        _addrs = _machine_addresses
+    if _resolve is None:
+        _resolve = _resolved_addresses
+    try:
+        mine, answers = _addrs(), _resolve(host)
+    except OSError:
+        return url
+    if not (mine & answers):
+        return url
+    netloc = "127.0.0.1" + (f":{port}" if port else "")
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+
+
+def _machine_addresses() -> set:
+    """Every IPv4 address owned by an interface of this machine (loopback, LAN, tailscale).
+    Raises where the platform has no interface list (Windows: no socket.if_addrs) — the caller
+    then dials the URL exactly as configured, which is what it does today."""
+    if_addrs = getattr(socket, "if_addrs", None)
+    if if_addrs is None:
+        raise OSError("this platform has no interface address list")
+    return {str(a[4][0]) for lst in if_addrs().values() for a in lst if a[0] == socket.AF_INET}
+
+
+def _resolved_addresses(host: str) -> set:
+    return {ai[4][0] for ai in socket.getaddrinfo(host, None, socket.AF_INET)}
+
+
+#: Live runs that no store ever keeps: the kanban board's worker sessions ride the live list with
+#: `source: kanban`, and a worker's own session and one-off runs carry a `local-` stored key. Every
+#: store answers such an id with a permanent 404 — asking was measured at one sweep of every
+#: profile's store per untracked id per discovery pass (278 sweeps of 11 stores in 100 minutes on a
+#: busy board), and mirroring one could never attach.
+_NEVER_KEPT_SOURCES = frozenset({"kanban"})
+
+
+def _never_kept(row: dict, stored: str) -> bool:
+    return stored.startswith("local-") or str(row.get("source") or "") in _NEVER_KEPT_SOURCES
 
 _CREDENTIAL_IN_URL = re.compile(r"([?&](?:token|ticket)=)[^&\s'\"<>]*")
 
@@ -576,12 +634,16 @@ UNKNOWN_CAPABILITIES_HINT = ("vory-push: this Hermes does not know client.capabi
 
 class Gateway:
     def __init__(self) -> None:
-        #: Exactly the URL the user typed in the app; nothing else is tried.
-        self.url = env("HERMES_PUSH_GATEWAY_URL").rstrip("/")
-        if not self.url:
+        #: Exactly the URL the user typed in the app; nothing else is tried, except a URL naming
+        #: this very machine, which is dialed over loopback (see _local_dial_url).
+        configured = env("HERMES_PUSH_GATEWAY_URL").rstrip("/")
+        if not configured:
             sys.exit("set HERMES_PUSH_GATEWAY_URL")
         #: The URL the phone uses: pushes carry it so the app can route to the right connection.
-        self.public_url = env("HERMES_PUSH_PUBLIC_URL").rstrip("/") or self.url
+        self.public_url = env("HERMES_PUSH_PUBLIC_URL").rstrip("/") or configured
+        self.url = _local_dial_url(configured)
+        if self.url != configured:
+            log.info("the gateway URL names this machine; dialing it as %s", self.url)
         #: How the last connection was made, for the status heartbeat.
         self.transport = ""
         self.token = env("HERMES_PUSH_GATEWAY_TOKEN")
@@ -1283,33 +1345,43 @@ class Relay:
             self.session_profile = found
         self._session_profile_at = time.time()
 
-    def _profile_by_probe(self, stored: str, profiles: list) -> str | None:
-        """Last resort for an id no list carries: ask each profile's store for it. The caller
-        shields the dead ends (_probe_shielded) and remembers the answers; this asks once."""
+    def _profile_by_probe(self, stored: str, profiles: list) -> tuple[str | None, bool]:
+        """``(profile that has it, refused)`` for an id no list carries: ask each profile's store.
+        `refused` is True only when every store that was asked answered 404 — no store keeps this
+        id, and none will later: a store creates no row for a run after the fact. A store that
+        failed to answer at all (down, unreachable, a server error) withholds that verdict: the id
+        may be kept and merely unreadable right now, and a companion cut off from its gateway must
+        not mark its sessions gone. The caller shields the refusals (_probe_shielded) and
+        remembers the answers; this asks once."""
+        refused, asked = True, 0
         for name in profiles:
             if not name:
                 continue
+            asked += 1
             try:
                 r = self.gw._http("GET", f"/api/sessions/{urllib.parse.quote(stored)}?profile={urllib.parse.quote(name)}")
                 if isinstance(r, dict) and (r.get("id") or r.get("session")):
-                    return name
+                    return name, False
+                refused = False  # an answer that is neither a hit nor a refusal: no verdict
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    refused = False
             except Exception:  # noqa: BLE001
-                continue
-        return None
+                refused = False
+        return None, refused and asked > 0
 
     def _probe_shielded(self, stored: str) -> bool:
-        """True while a failed probe still shields the id: no store had it PROBE_MISS_SECONDS ago.
-        A kanban worker's own session and a `local-` run are never kept by a store, so asking the
-        whole server about them again minutes later answers the same nothing — and discovery would
-        pay a request per profile for the same dead end forever, as it once did."""
-        at = self._probe_miss.get(stored)
-        return at is not None and time.time() - at < PROBE_MISS_SECONDS
+        """True once a full sweep of the stores has refused the id with a 404 everywhere. That
+        refusal is permanent — the id is never asked about again. It used to be re-asked every
+        ten minutes, which on a busy board was a fresh sweep of every profile's store each
+        time: the same nothing, answered over and over, at up to a dozen requests a second."""
+        return stored in self._probe_miss
 
     def _remember_probe_miss(self, stored: str) -> None:
-        """Shield the id, and let the shields of every other one age out on the way."""
-        now = time.time()
-        self._probe_miss = {k: v for k, v in self._probe_miss.items() if now - v < PROBE_MISS_SECONDS}
-        self._probe_miss[stored] = now
+        """Shield the refused id for good, with a ceiling: past the limit the oldest shield goes."""
+        self._probe_miss[stored] = time.time()
+        while len(self._probe_miss) > PROBE_MISS_LIMIT:
+            self._probe_miss.pop(next(iter(self._probe_miss)))
 
     def _note_bot_chats(self, listed: list) -> None:
         """Each profile's Bot Chat from profiles.list (`canonical_session`)."""
@@ -1363,26 +1435,32 @@ class Relay:
                 # Which bot: the tagged all-profiles list, and only when it misses — an old chat past
                 # the list's recent limit, a chat its profile stopped listing — a probe of the stores
                 # (see _profile_by_probe). Never a guess: resuming with the wrong profile moves the
-                # chat into that store. One id per pass: the workers and local runs a busy board
-                # keeps live take turns at the last-resort asks minutes apart, instead of every
-                # profile answering for every one of them on every pass. And the asking is remembered
-                # either way — an id every store refused is not asked again for PROBE_MISS_SECONDS,
-                # a store that had it is not asked again about it.
+                # chat into that store. A run no store ever keeps (a kanban worker's session, a
+                # `local-` run — _never_kept) is never asked about at all: every store answers such
+                # an id with a permanent 404 and its mirror could never attach, while asking was
+                # measured at one sweep of every profile's store per id per pass on a busy board.
+                # Otherwise one id per pass, and the asking is remembered either way — an id every
+                # store answered 404 is never asked about again, a store that had it is not.
                 pname = self.session_profile.get(stored)
                 if pname is None:
                     pname = self._probed_hits.get(stored)
                 elif stored in self._probed_hits:
                     del self._probed_hits[stored]  # the list's word outranks a past probe
+                if pname is None and _never_kept(s, stored):
+                    log.debug("not mirroring %s: no store keeps this kind of run", stored[:12])
+                    continue
                 if pname is None and not probed_this_pass and not self._probe_shielded(stored):
                     probed_this_pass = True
                     self._refresh_session_profiles(profiles, force=True)
-                    pname = self.session_profile.get(stored) or self._profile_by_probe(stored, profiles)
+                    found, refused = self._profile_by_probe(stored, profiles)
+                    pname = self.session_profile.get(stored) or found
                     if pname is None:
-                        self._remember_probe_miss(stored)
-                    else:
+                        if refused:
+                            self._remember_probe_miss(stored)
+                    elif found:
                         if len(self._probed_hits) > 256:
                             self._probed_hits.clear()
-                        self._probed_hits[stored] = pname
+                        self._probed_hits[stored] = found
                 if pname is None:
                     if len([p for p in profiles if p]) <= 1:
                         pname = next((p for p in profiles if p), None) or "default"

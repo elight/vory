@@ -1004,17 +1004,20 @@ class OneKeptAliveConnectionTests(OwnHome, unittest.TestCase):
 
 
 class DozingDiscoveryTests(OwnHome, unittest.IsolatedAsyncioTestCase):
-    """Discovery dozes until the gateway says something moved. A live session no store keeps — a
-    kanban worker's own session, a `local-` run — used to cost a probe of every profile on every
-    pass, around the clock, because the nothing they answer was never remembered. The dead ends
-    are now remembered, the hits are too, and a `sessions.changed` is what wakes discovery."""
+    """Discovery dozes until the gateway says something moved, and the stores' answers end the
+    asking: an id every store answered 404 is refused for good, and the runs no store ever keeps —
+    a kanban worker's own session, a `local-` run — are never probed at all. They used to cost a
+    sweep of every profile's store per id per pass, around the clock: on a busy board that is a
+    dozen requests a second, every one of them a permanent 404."""
 
     class Gw:
         """The RPCs and REST a discovery pass asks, scripted: no session the aggregate list names,
-        stores holding only what `stores` says, and every other ask answered 404."""
+        stores holding only what `stores` says, stores named in `errors` not answering at all,
+        and every other ask answered 404."""
 
-        def __init__(self, profiles, live, stores=None) -> None:
+        def __init__(self, profiles, live, stores=None, errors=None) -> None:
             self.profiles, self.live, self.stores = profiles, live, stores or {}
+            self.errors = errors or set()
             self.http: list[str] = []
 
         async def call(self, method, params):
@@ -1030,7 +1033,10 @@ class DozingDiscoveryTests(OwnHome, unittest.IsolatedAsyncioTestCase):
                 return {"sessions": []}
             head, _, query = path[len("/api/sessions/"):].partition("?")
             stored = urllib.parse.unquote(head)
-            if self.stores.get(urllib.parse.parse_qs(query).get("profile", [""])[0]) == stored:
+            profile = urllib.parse.parse_qs(query).get("profile", [""])[0]
+            if profile in self.errors:
+                raise urllib.error.URLError("the store does not answer")
+            if self.stores.get(profile) == stored:
                 return {"id": stored, "session": {"id": stored}}
             raise urllib.error.HTTPError("http://gateway" + path, 404, "not found", {}, io.BytesIO(b"{}"))
 
@@ -1047,27 +1053,45 @@ class DozingDiscoveryTests(OwnHome, unittest.IsolatedAsyncioTestCase):
     def probes(gw, stored: str) -> list[str]:
         return [p for p in gw.http if p.startswith("/api/sessions/" + urllib.parse.quote(stored))]
 
-    async def test_an_unplaceable_id_is_asked_about_once_then_shielded(self) -> None:
-        stored = "local-dead0001beef0000"
+    async def test_an_unplaceable_id_is_asked_about_once_then_never_again(self) -> None:
+        stored = "chat-past-the-limit-1"
         gw = self.Gw(["alpha", "beta"], [{"id": "run-7", "session_key": stored}])
         relay = self.relay(gw)
         await relay.discover()
         self.assertEqual(len(self.probes(gw, stored)), 2, "the profiles were not each asked once")
-        self.assertTrue(relay._probe_shielded(stored), "the dead end was not remembered")
+        self.assertTrue(relay._probe_shielded(stored), "the refusal was not remembered")
         asked = len(gw.http)
         await relay.discover()
+        relay._probe_miss[stored] -= 36_000   # an hour on: a 404 is a permanent refusal, not a retry
         await relay.discover()
-        self.assertEqual(self.probes(gw, stored), self.probes(gw, stored)[:2], "a shielded dead end was probed again")
-        self.assertEqual(len(gw.http), asked, "a shielded id still cost the gateway requests")
+        self.assertEqual(self.probes(gw, stored), self.probes(gw, stored)[:2], "a refused id was probed again")
+        self.assertEqual(len(gw.http), asked, "a refused id still cost the gateway requests")
 
-    async def test_the_shield_ages_out(self) -> None:
-        stored = "local-dead0002beef0000"
-        gw = self.Gw(["alpha", "beta"], [{"id": "run-8", "session_key": stored}])
+    async def test_a_worker_run_is_never_asked_about(self) -> None:
+        """A kanban worker's own session and a `local-` run live in no store: discovery must not
+        spend one request per profile on them, not even the first time. Mirroring one could never
+        attach, so skipping it asks the phone for nothing."""
+        gw = self.Gw(["alpha", "beta"], [
+            {"id": "run-11", "session_key": "local-dead0003beef0000"},
+            {"id": "run-12", "session_key": "worker-44", "source": "kanban"},
+        ])
         relay = self.relay(gw)
         await relay.discover()
-        relay._probe_miss[stored] -= hermes_push.PROBE_MISS_SECONDS + 1
         await relay.discover()
-        self.assertEqual(len(self.probes(gw, stored)), 4, "an aged-out dead end was not asked about again")
+        self.assertEqual(self.probes(gw, "local-dead0003beef0000"), [], "a local- run was probed")
+        self.assertEqual(self.probes(gw, "worker-44"), [], "a kanban worker session was probed")
+        self.assertEqual(relay.attached, {}, "a run no store keeps was mirrored anyway")
+
+    async def test_a_store_that_cannot_answer_is_not_a_refusal(self) -> None:
+        """404 from every store is terminal; a store that never answered at all is no verdict —
+        the id may be kept and merely unreadable right now, so the next pass asks again."""
+        stored = "chat-maybe-in-beta"
+        gw = self.Gw(["alpha", "beta"], [{"id": "run-13", "session_key": stored}], errors={"alpha"})
+        relay = self.relay(gw)
+        await relay.discover()
+        self.assertFalse(relay._probe_shielded(stored), "a store failure was taken for a refusal")
+        await relay.discover()
+        self.assertEqual(len(self.probes(gw, stored)), 4, "the unreadable id was not asked about again")
 
     async def test_a_probe_answer_is_reused(self) -> None:
         stored = "old-chat-past-the-list"
@@ -1091,3 +1115,62 @@ class DozingDiscoveryTests(OwnHome, unittest.IsolatedAsyncioTestCase):
         relay.on_event({"type": "sessions.changed", "payload": {}})
         self.assertTrue(relay._discover_due, "a sessions.changed did not call for discovery")
         await asyncio.sleep(0)          # let the bot-chat look the event started run down
+
+
+class LocalDialTests(OwnHome, unittest.TestCase):
+    """A companion whose URL names its own machine must not make that machine dial itself through
+    Tailscale: every request becomes a socket whose two ends sit in one process. The dial goes to
+    loopback instead; the phone keeps the configured URL, and everything else — https, foreign
+    hosts, names that will not resolve, and platforms with no interface list — is dialed as typed."""
+
+    SELF = "100.99.126.83"
+
+    @staticmethod
+    def dial(url, mine=None, answers=None):
+        return hermes_push._local_dial_url(
+            url,
+            _addrs=lambda: {"127.0.0.1", "192.168.1.241", LocalDialTests.SELF} if mine is None else mine,
+            _resolve=lambda host: {LocalDialTests.SELF} if answers is None else answers)
+
+    def test_the_machines_own_tailnet_address_is_dialed_as_loopback(self) -> None:
+        self.assertEqual(self.dial("http://hermes.example.ts.net:9119"), "http://127.0.0.1:9119")
+        self.assertEqual(self.dial("http://192.168.1.241:9119/api/x"), "http://127.0.0.1:9119/api/x")
+
+    def test_a_foreign_host_and_an_https_url_are_dialed_as_typed(self) -> None:
+        self.assertEqual(self.dial("http://elsewhere.example.ts.net:9119", answers={"203.0.113.9"}),
+                         "http://elsewhere.example.ts.net:9119")
+        self.assertEqual(self.dial("https://hermes.example.ts.net:9119"), "https://hermes.example.ts.net:9119")
+
+    def test_nothing_is_rewritten_without_an_answer(self) -> None:
+        self.assertEqual(self.dial("http://gone.example.ts.net:9119", answers=set()),
+                         "http://gone.example.ts.net:9119")
+
+        def no_names(host):
+            raise OSError("name does not resolve")
+        self.assertEqual(hermes_push._local_dial_url("http://gone.example.ts.net:9119",
+                                                     _addrs=lambda: {"127.0.0.1"}, _resolve=no_names),
+                         "http://gone.example.ts.net:9119")
+
+        def no_interfaces():
+            raise OSError("this platform has no interface address list")
+        self.assertEqual(hermes_push._local_dial_url("http://hermes.example.ts.net:9119",
+                                                     _addrs=no_interfaces, _resolve=lambda h: {self.SELF}),
+                         "http://hermes.example.ts.net:9119")
+
+    def test_a_loopback_url_never_reaches_the_resolver(self) -> None:
+        def never(_host):
+            raise AssertionError("loopback needs no lookup")
+        self.assertEqual(hermes_push._local_dial_url("http://127.0.0.1:9119", _addrs=never, _resolve=never),
+                         "http://127.0.0.1:9119")
+
+    def test_the_phone_still_sees_the_configured_url(self) -> None:
+        """The rewrite moves the dial, not the identity: pushes, status and the app keep the URL
+        that was typed; only the socket goes to loopback."""
+        home = self.own_home({"HERMES_PUSH_GATEWAY_URL": "http://hermes.example.ts.net:9119"})
+        self.write_webapp_token(home, "t" * 43)
+        saved = hermes_push._local_dial_url
+        self.addCleanup(setattr, hermes_push, "_local_dial_url", saved)
+        hermes_push._local_dial_url = lambda url: "http://127.0.0.1:9119"
+        gw = hermes_push.Gateway()
+        self.assertEqual(gw.url, "http://127.0.0.1:9119")
+        self.assertEqual(gw.public_url, "http://hermes.example.ts.net:9119")
