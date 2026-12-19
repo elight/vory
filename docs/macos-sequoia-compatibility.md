@@ -22,3 +22,14 @@ Both builds opened, connected and finished a reply.
 I haven't checked Tahoe because the MacBook is on macOS 27.3. Keychain, iCloud,
 widgets and push notifications still need a signed build. I didn't rerun iOS
 or watchOS for this update.
+
+## Re-rebase note (2026-12-19)
+
+The branch was rebased again onto `release-1.5.1` at `7445556` (the base had
+moved on since `5e1d61a`: the iPhone Duo's stock tab bar, the chat thread's
+paging and the reply bar's keyboard work). The conflicts were resolved by
+keeping the base's newer UI code and re-applying the compatibility boundary on
+top: every Liquid Glass call site the base added since the last rebase goes
+through `VoryGlass.swift` like the rest. `VoryGlassCompatibilityTests` covers
+the boundary's shared description: kind, tint and interactivity survive the
+copy semantics, and the shared glasses stay plain.
